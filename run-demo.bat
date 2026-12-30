@@ -1,4 +1,5 @@
 @echo off
 cd /d "%~dp0"
-python start_demo.py
+where py >nul 2>nul
+if %errorlevel%==0 (py -3 start_demo.py) else (python start_demo.py)
 pause

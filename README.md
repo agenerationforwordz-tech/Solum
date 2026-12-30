@@ -40,10 +40,12 @@ Want to see Solum working before you set anything up? Download this repo and run
 ```bash
 git clone https://github.com/agenerationforwordz-tech/solum.git
 cd solum
-python start_demo.py
+python3 start_demo.py        # Windows: py start_demo.py
 ```
 
-On Windows you can just double click `run-demo.bat` instead (on Mac or Linux, `./run-demo.sh`). The launcher installs the dependencies the first time, then opens `http://localhost:4320` with a dashboard, semantic search, and the 3D constellation already full of example thoughts. It is all sample data on a throwaway database that resets every run, so explore freely. When you are ready for your own, see Getting started below.
+Solum needs Python 3.11 or newer. On Ubuntu, Debian or Raspberry Pi OS, run `sudo apt install git python3-venv` first.
+
+On Windows you can just double click `run-demo.bat` instead (on Mac or Linux, `./run-demo.sh`). The launcher installs the dependencies into a `.demo-venv` folder the first time, then opens `http://localhost:4320` with a dashboard, semantic search, and the 3D constellation already full of example thoughts. It is all sample data on a throwaway database that resets every run, so explore freely. When you are ready for your own, see Getting started below.
 
 ## Getting started
 
@@ -56,13 +58,13 @@ The whole database is one local file. No external services.
 ```bash
 git clone https://github.com/agenerationforwordz-tech/solum.git
 cd solum
-python -m venv venv
+python3 -m venv venv            # Windows: py -m venv venv
 source venv/bin/activate        # Windows: venv\Scripts\activate
 pip install -r requirements.txt
 python server.py
 ```
 
-That is it. Open `http://localhost:4320` and the dashboard walks you through first run setup. The embedding model downloads once (about 170 MB) and is cached after that. Your memory lives in `data/brain.db`.
+That is it. Open `http://localhost:4320` and the dashboard walks you through first run setup. The embedding model downloads once (about 210 MB) and is cached after that. Your memory lives in `data/brain.db`.
 
 ### Scale up (PostgreSQL + pgvector)
 
