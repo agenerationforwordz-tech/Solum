@@ -26,7 +26,8 @@ URL = f"http://localhost:{PORT}"
 def ensure_deps():
     """Install requirements the first time (idempotent)."""
     try:
-        import mcp, fastembed, numpy, uvicorn, starlette  # noqa: F401
+        # mcp.server.fastmcp only exists in mcp 1.x, so this also catches a version that is too new
+        import mcp.server.fastmcp, fastembed, numpy, uvicorn, starlette  # noqa: F401
         return
     except ImportError:
         pass
@@ -37,9 +38,14 @@ def ensure_deps():
     )
 
 
+# The demo wipes its database on every run, so it must never share a folder with a real install,
+# which keeps its memory in data/brain.db.
+DEMO_DATA = os.path.join(HERE, "data", "demo")
+
+
 def prep_db():
-    """Copy the sample database into place. Fresh each run, so the demo resets."""
-    data = os.path.join(HERE, "data")
+    """Copy the sample database into the demo's own folder. Fresh each run, so the demo resets."""
+    data = DEMO_DATA
     os.makedirs(data, exist_ok=True)
     dst = os.path.join(data, "brain.db")
     for ext in ("", "-wal", "-shm"):
@@ -72,6 +78,7 @@ def main():
     env = dict(os.environ)
     env["SOLUM_DB_BACKEND"] = "sqlite"
     env["SOLUM_DEMO_MODE"] = "true"
+    env["SOLUM_DATA_DIR"] = DEMO_DATA
     env.setdefault("SOLUM_PORT", PORT)
     print(f"[demo] Starting the Solum demo. Open {URL} when it says it is ready.")
     threading.Thread(target=open_when_ready, daemon=True).start()

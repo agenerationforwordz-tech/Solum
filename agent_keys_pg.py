@@ -14,7 +14,11 @@ import psycopg2
 import psycopg2.extras
 
 # Use the shared PostgreSQL connection pool from db.py
-from db import _get_conn
+# WHY db_pg and not db: db.py is only a backend switch that does
+# `from db_pg import *`, and a star import skips names starting with "_". Importing
+# _get_conn from db crashed SOLUM at startup on PostgreSQL. This module IS the
+# Postgres backend, so take it straight from db_pg.
+from db_pg import _get_conn
 
 # The active/total agent caps are RAISED only by a cryptographically SIGNED
 # license, never by a bare env var. licensing.py is the verification half.

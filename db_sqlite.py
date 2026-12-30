@@ -14,7 +14,7 @@ import os
 import struct
 import numpy as np
 from datetime import datetime, timedelta
-from config import DB_PATH, DATA_DIR, BACKUP_DIR, EMBEDDING_DIM, DEDUP_THRESHOLD
+from config import DB_PATH, DATA_DIR, BACKUP_DIR, EMBEDDING_DIM, DEDUP_THRESHOLD, CLUSTER_THRESHOLD_LOW
 
 # --- Encryption at rest (Option 2: SQLCipher) ---
 # If SOLUM_DB_ENCRYPT=true, uses pysqlcipher3 instead of sqlite3.
@@ -199,6 +199,8 @@ def init_db():
     if "branch_label" not in existing_cols:
         conn.execute("ALTER TABLE thoughts ADD COLUMN branch_label TEXT DEFAULT NULL")
         print("[db] Added branch_label column to thoughts table")
+    # Highest top-level and branch numbers given out so far (see _next_id)
+    conn.execute("CREATE TABLE IF NOT EXISTS id_counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL)")
 
     # --- Performance indexes ---
     # Without these, queries filtering by created_at or type do full table scans.
@@ -276,6 +278,177 @@ def log_history(thought_id, action, old_content=None, new_content=None, changed_
     conn.close()
 
 
+# Branches (thoughts filed under a star) use their own number range, the same as the PostgreSQL
+# backend, so they never use up a top-level number. People see them as "<star>.<letter>".
+BRANCH_ID_START = 1_000_000
+
+
+def _index_to_branch_label(n):
+    """0->a, 1->b ... 25->z, 26->aa, 27->ab ..."""
+    n, label = int(n), ""
+    while True:
+        label = chr(ord("a") + (n % 26)) + label
+        n = n // 26 - 1
+        if n < 0:
+            return label
+
+
+def _branch_label_to_index(label):
+    """Inverse of the above. None for anything that isn't a plain lowercase label."""
+    if not label or not label.isascii() or not label.isalpha() or not label.islower():
+        return None
+    n = 0
+    for ch in label:
+        n = n * 26 + (ord(ch) - ord("a") + 1)
+    return n - 1
+
+
+def _next_branch_label(conn, parent_id):
+    """One past the HIGHEST letter used under this star. Counting children instead would hand
+    a letter out twice after a branch moves away."""
+    rows = conn.execute(
+        "SELECT branch_label FROM thoughts WHERE parent_id = ? AND branch_label IS NOT NULL", (parent_id,)
+    ).fetchall()
+    used = [i for i in (_branch_label_to_index(r["branch_label"]) for r in rows) if i is not None]
+    return _index_to_branch_label(max(used) + 1 if used else 0)
+
+
+def _root_star_id(conn, thought_id):
+    """Climb parent links to the top-level star. One level only: a branch can't hold branches."""
+    seen, current = set(), thought_id
+    while current not in seen and len(seen) < 100:
+        seen.add(current)
+        row = conn.execute("SELECT parent_id FROM thoughts WHERE id = ?", (current,)).fetchone()
+        if row is None or row["parent_id"] is None:
+            return current
+        current = row["parent_id"]
+    return current
+
+
+def _next_id(conn, branch):
+    """Next number in the top-level range or the branch range.
+
+    SQLite's own AUTOINCREMENT can't be used here: it always continues from the largest id in the
+    table, so the first branch (1,000,000) would push the next top-level thought to 1,000,001.
+    The highest number ever given out is kept in id_counters so a deleted thought's number is not reused.
+    The caller must already hold the write lock (BEGIN IMMEDIATE).
+    """
+    name = "branch" if branch else "top"
+    where = f"id >= {BRANCH_ID_START}" if branch else f"id >= 0 AND id < {BRANCH_ID_START}"
+    highest = conn.execute(f"SELECT MAX(id) FROM thoughts WHERE {where}").fetchone()[0]
+    saved = conn.execute("SELECT value FROM id_counters WHERE name = ?", (name,)).fetchone()
+    candidates = [BRANCH_ID_START - 1 if branch else 0, highest or 0, saved["value"] if saved else 0]
+    if not saved and not branch:
+        # First run on an older database: respect numbers AUTOINCREMENT already gave out and deleted.
+        seq = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'thoughts'").fetchone()
+        if seq and seq["seq"] < BRANCH_ID_START:
+            candidates.append(seq["seq"])
+    new_id = max(candidates) + 1
+    conn.execute("INSERT INTO id_counters (name, value) VALUES (?, ?) "
+                 "ON CONFLICT(name) DO UPDATE SET value = excluded.value", (name, new_id))
+    return new_id
+
+
+def get_root_star(thought_id):
+    """The top-level star a thought lives under (the thought itself if it is a star)."""
+    conn = get_db()
+    try:
+        return _root_star_id(conn, thought_id)
+    finally:
+        conn.close()
+
+
+def get_display_id(thought_id):
+    """The id people see: '12.a' for a branch, '12' for a top-level thought. Returns a string."""
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT id, parent_id, branch_label FROM thoughts WHERE id = ?", (thought_id,)).fetchone()
+    finally:
+        conn.close()
+    if row and row["branch_label"] and row["parent_id"] is not None:
+        return f"{row['parent_id']}.{row['branch_label']}"
+    return str(thought_id)
+
+
+def get_children(parent_id):
+    """Return the direct children of a star (id, content preview, type, created_at)."""
+    conn = get_db()
+    try:
+        rows = conn.execute(
+            """SELECT id, content, type, created_at, status, priority, branch_label FROM thoughts
+               WHERE parent_id = ? ORDER BY branch_label IS NULL, LENGTH(branch_label), branch_label, created_at""",
+            (parent_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [{
+        "id": f"{parent_id}.{r['branch_label']}" if r["branch_label"] else r["id"],
+        "raw_id": r["id"],
+        "preview": r["content"][:150] + "..." if len(r["content"]) > 150 else r["content"],
+        "type": r["type"],
+        "status": r["status"],
+        "priority": r["priority"],
+        "created_at": r["created_at"],
+    } for r in rows]
+
+
+def set_parent(thought_id, parent_id):
+    """File a thought under a star, or unlink it with parent_id=None. Returns (ok, message)."""
+    if parent_id is not None and parent_id == thought_id:
+        return False, "A thought cannot be its own parent."
+    conn = get_db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")   # take the write lock first so two agents can't get the same letter
+        row = conn.execute("SELECT id, parent_id, branch_label FROM thoughts WHERE id = ?", (thought_id,)).fetchone()
+        if not row:
+            return False, f"Thought #{thought_id} not found."
+        requested, note, label = parent_id, "", None
+        if parent_id is not None:
+            if not conn.execute("SELECT 1 FROM thoughts WHERE id = ?", (parent_id,)).fetchone():
+                return False, f"Parent #{parent_id} not found."
+            parent_id = _root_star_id(conn, parent_id)
+            if parent_id == thought_id:
+                return False, f"Cycle blocked: #{requested} sits under #{thought_id}, so #{thought_id} can't become its child."
+            if parent_id != requested:
+                note = f" (#{requested} is a branch, so it was filed under its star #{parent_id})"
+            already = row["parent_id"] == parent_id and row["branch_label"]
+            label = row["branch_label"] if already else _next_branch_label(conn, parent_id)
+        conn.execute("UPDATE thoughts SET parent_id = ?, branch_label = ? WHERE id = ?", (parent_id, label, thought_id))
+        conn.commit()
+    finally:
+        conn.close()   # closing without commit undoes the early-return paths
+    log_history(thought_id, action="update", changed_fields=["parent_id"], source="set_parent")
+    if parent_id is None:
+        return True, f"Unlinked #{thought_id}. It is now a top-level star."
+    return True, f"Linked #{thought_id} as {parent_id}.{label}, a child of #{parent_id}.{note}"
+
+
+def find_cluster_candidates(embedding, low=None, high=None):
+    """Related-but-not-duplicate thoughts, closest first: similarity in [low, high).
+    Used to suggest a star to file a new thought under. Imported history (negative ids) is left out."""
+    low = CLUSTER_THRESHOLD_LOW if low is None else low
+    high = DEDUP_THRESHOLD if high is None else high
+    conn = get_db()
+    try:
+        rows = conn.execute(
+            """SELECT t.id, t.content, e.embedding FROM thought_embeddings e
+               JOIN thoughts t ON t.id = e.thought_id WHERE t.id >= 0"""
+        ).fetchall()
+    finally:
+        conn.close()
+    if not rows:
+        return []
+    query = np.array(embedding, dtype=np.float32)
+    query = query / (np.linalg.norm(query) + 1e-10)
+    matrix = np.stack([_deserialize_embedding(r["embedding"]) for r in rows])
+    scores = (matrix / (np.linalg.norm(matrix, axis=1, keepdims=True) + 1e-10)) @ query
+    return [{
+        "id": rows[i]["id"],
+        "preview": rows[i]["content"][:150] + "..." if len(rows[i]["content"]) > 150 else rows[i]["content"],
+        "similarity": round(float(scores[i]), 4),
+    } for i in np.argsort(scores)[::-1] if low <= scores[i] < high]
+
+
 def store_thought(
     content,
     embedding,
@@ -287,6 +460,7 @@ def store_thought(
     trigger="unknown",
     status="none",
     priority=0,
+    parent_id=None,
 ):
     """Store a new thought with its embedding.
 
@@ -299,6 +473,7 @@ def store_thought(
         source: Where this came from (manual, claude-code, codex, telegram, migration)
         machine: Which device uploaded this (laptop, desktop, phone, server, etc.)
         trigger: How capture was initiated (auto, requested, manual)
+        parent_id: File it as a branch of this star (a branch id is climbed to its star)
 
     Returns:
         The new thought's ID
@@ -309,12 +484,20 @@ def store_thought(
     priority = _normalize_priority(priority)
     conn = get_db()
 
+    # Take the write lock before picking a number, so two agents saving at once can't get the same one
+    conn.execute("BEGIN IMMEDIATE")
+    label = None
+    if parent_id is not None:
+        parent_id = _root_star_id(conn, parent_id)
+        label = _next_branch_label(conn, parent_id)
+    thought_id = _next_id(conn, branch=parent_id is not None)
     # Insert the thought itself
-    cursor = conn.execute(
-        "INSERT INTO thoughts (content, type, tags, people, source, machine, trigger, status, priority) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (content, thought_type, json.dumps(tags), json.dumps(people), source, machine, trigger, status, priority)
+    conn.execute(
+        """INSERT INTO thoughts (id, content, type, tags, people, source, machine, trigger, status, priority, parent_id, branch_label)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (thought_id, content, thought_type, json.dumps(tags), json.dumps(people), source, machine, trigger,
+         status, priority, parent_id, label)
     )
-    thought_id = cursor.lastrowid
 
     # Insert the vector embedding as a binary blob
     conn.execute(
@@ -1264,7 +1447,8 @@ def update_thought(
             # FTS5 contentless tables: use proper contentless delete syntax, then insert new
             conn.execute(
                 "INSERT INTO thoughts_fts(thoughts_fts, rowid, content, tags, people) VALUES('delete', ?, ?, ?, ?)",
-                (thought_id, row["content"], " ".join(current_tags), " ".join(current_people))
+                (thought_id, old_content, " ".join(json.loads(existing["tags"] or "[]")),
+                 " ".join(json.loads(existing["people"] or "[]")))
             )
             conn.execute(
                 "INSERT INTO thoughts_fts (rowid, content, tags, people) VALUES (?, ?, ?, ?)",
@@ -1654,7 +1838,7 @@ def get_startup_bundle(
     }
 
 
-def get_thought_history(thought_id=None, limit=50):
+def get_thought_history(thought_id=None, limit=50, action=None):
     """Get audit trail entries from the thought_history table.
 
     Two modes:
@@ -1669,6 +1853,7 @@ def get_thought_history(thought_id=None, limit=50):
 
     Args:
         thought_id: Optional — filter to a specific thought's history
+        action: Optional filter, 'create' / 'update' / 'delete'
         limit: Max entries to return (default 50, which is generous enough
                to see a full thought's lifecycle without overwhelming the response)
 
@@ -1677,25 +1862,21 @@ def get_thought_history(thought_id=None, limit=50):
     """
     conn = get_db()
 
+    # Build WHERE from whichever filters were given. Only fixed text goes into the SQL; values are passed as ?.
+    conditions, params = [], []
     if thought_id is not None:
-        # Mode 1: History for a specific thought — uses idx_history_thought_id index
-        rows = conn.execute(
-            """SELECT id, thought_id, action, old_content, new_content, changed_fields, source, timestamp
-               FROM thought_history
-               WHERE thought_id = ?
-               ORDER BY timestamp DESC
-               LIMIT ?""",
-            (thought_id, limit)
-        ).fetchall()
-    else:
-        # Mode 2: Recent history across all thoughts — uses idx_history_timestamp index
-        rows = conn.execute(
-            """SELECT id, thought_id, action, old_content, new_content, changed_fields, source, timestamp
-               FROM thought_history
-               ORDER BY timestamp DESC
-               LIMIT ?""",
-            (limit,)
-        ).fetchall()
+        conditions.append("thought_id = ?")
+        params.append(thought_id)
+    if action:
+        conditions.append("action = ?")
+        params.append(action)
+    where = "WHERE " + " AND ".join(conditions) if conditions else ""
+    # id breaks ties: several changes can share one second, and the newest must still come first
+    rows = conn.execute(
+        f"""SELECT id, thought_id, action, old_content, new_content, changed_fields, source, timestamp
+            FROM thought_history {where} ORDER BY timestamp DESC, id DESC LIMIT ?""",
+        (*params, limit)
+    ).fetchall()
 
     conn.close()
 
@@ -1854,6 +2035,32 @@ def get_system_config(key):
         return row["value"]
     except (TypeError, IndexError, KeyError):
         return row[0]
+
+
+def get_latest_checkpoint(agent_tag):
+    """Newest thought tagged both 'checkpoint' and agent_tag ('agent:<name>'), as a dict, or None."""
+    conn = get_db()
+    try:
+        row = conn.execute(
+            """SELECT id, content, created_at FROM thoughts
+               WHERE EXISTS (SELECT 1 FROM json_each(tags) WHERE value = 'checkpoint')
+                 AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)
+               ORDER BY id DESC LIMIT 1""",
+            (agent_tag,),
+        ).fetchone()
+    finally:
+        conn.close()
+    return dict(row) if row else None
+
+
+def get_embedding(thought_id):
+    """A thought's stored vector as a numpy array, or None."""
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT embedding FROM thought_embeddings WHERE thought_id = ?", (thought_id,)).fetchone()
+    finally:
+        conn.close()
+    return _deserialize_embedding(row["embedding"]) if row else None
 
 
 def get_constellation_rows():

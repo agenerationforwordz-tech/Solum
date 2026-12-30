@@ -507,6 +507,8 @@ def capture_thought(
                    (e.g. a build spec under a product note). Leave None for a
                    normal top-level thought — capture will SUGGEST a parent if
                    it finds a related star in the 0.70-0.85 cluster band.
+                   If parent_id is itself a branch, the thought is filed
+                   under that branch's top-level star (one level only).
 
     Returns:
         Confirmation message with the thought ID, plus a "related stars"
@@ -576,6 +578,14 @@ def capture_thought(
         if db.get_thought_by_id(pid) is None:
             return f"Parent #{pid} not found — not stored. Re-run with a valid parent_id, or omit it for a top-level thought."
 
+    # ONE LEVEL ONLY (star + branches): if the named parent is itself a branch,
+    # file under its top-level star. db.store_thought() does the same climb, so
+    # every write path is covered; doing it here too lets the reply say so.
+    requested_pid = pid
+    requested_disp = db.get_display_id(pid) if pid is not None else None
+    if pid is not None:
+        pid = db.get_root_star(pid)
+
     # Store in database
     thought_id = db.store_thought(
         content=content,
@@ -599,6 +609,11 @@ def capture_thought(
         # Branch capture — confirm it. Branches draw from a separate id counter,
         # so this did NOT consume a top-level Solum number.
         msg += f"\nSaved as branch {disp} under star #{pid} (no top-level number used)."
+        if pid != requested_pid:
+            msg += (
+                f"\n#{requested_disp} is a branch, not a star, so this was filed under its star "
+                f"#{pid} instead (one level only). If this follows #{requested_disp}, say so in the content."
+            )
     else:
         # SUGGEST A PARENT: look for related-but-not-duplicate stars in the
         # cluster band (0.70-0.85). If found, nudge the caller to link instead
@@ -645,7 +660,8 @@ def set_parent(thought_id: int, parent_id: int = None, ctx: Context = None) -> s
     Args:
         thought_id: The thought to (re)link.
         parent_id: The parent star's ID. Pass None or 0 to UNLINK (make it
-                   top-level again).
+                   top-level again). A branch ID is climbed to its star, and
+                   the thought gets the next unused letter there.
 
     Returns:
         Confirmation or a clear error (parent missing, self-parent, cycle).
@@ -1659,19 +1675,9 @@ def temporal_search(
         scored = []
         for r in results:
             # Look up the embedding for this thought
-            conn = db.get_db()
-            row = conn.execute(
-                "SELECT embedding FROM thought_embeddings WHERE thought_id = %s",
-                (r["id"],)
-            ).fetchone()
-            conn.close()
+            stored_vec = db.get_embedding(r["id"])
 
-            if row:
-                import struct
-                stored_vec = np.array(
-                    struct.unpack(f"{db.EMBEDDING_DIM}f", row["embedding"]),
-                    dtype=np.float32
-                )
+            if stored_vec is not None:
                 stored_norm = stored_vec / (np.linalg.norm(stored_vec) + 1e-10)
                 similarity = float(np.dot(query_norm, stored_norm))
                 r["similarity"] = round(similarity, 4)
@@ -1767,14 +1773,9 @@ def checkpoint(agent_name: str, content: str, ctx: Context = None) -> str:
     full = "[CHECKPOINT for %s] %s" % (name, body)
     emb = embedder.embed_text(full)
     # One current checkpoint per agent: tagged 'checkpoint' AND 'agent:<name>'.
-    conn = db.get_db()
-    row = conn.execute(
-        "SELECT id FROM thoughts WHERE (tags ? 'checkpoint') AND (tags ? %s) ORDER BY id DESC LIMIT 1",
-        (atag,),
-    ).fetchone()
-    conn.close()
+    row = db.get_latest_checkpoint(atag)
     if row:
-        cid = row["id"] if isinstance(row, dict) else row[0]
+        cid = row["id"]
         db.update_thought(cid, content=full, new_embedding=emb)
         action = "updated"
     else:
@@ -1803,12 +1804,7 @@ def get_checkpoint(agent_name: str, ctx: Context = None) -> str:
         return _rb
     name = (agent_name or "agent").strip().lower()
     atag = "agent:" + name
-    conn = db.get_db()
-    row = conn.execute(
-        "SELECT id, content, created_at FROM thoughts WHERE (tags ? 'checkpoint') AND (tags ? %s) ORDER BY id DESC LIMIT 1",
-        (atag,),
-    ).fetchone()
-    conn.close()
+    row = db.get_latest_checkpoint(atag)
     if not row:
         return "No checkpoint found for '%s' yet. Save one with checkpoint('%s', ...)." % (name, name)
     return json.dumps(
@@ -2816,7 +2812,9 @@ async def admin_api_agents_create(request):
     can_write = body.get('can_write', True)
     can_delete = body.get('can_delete', False)
     can_admin = body.get('can_admin', False)
-    agent, error = agent_keys.create_agent(agent_name, can_read, can_write, can_delete, can_admin, notes)
+    agent, error = agent_keys.create_agent(
+        agent_name, can_read=can_read, can_write=can_write,
+        can_delete=can_delete, can_admin=can_admin, notes=notes)
     if error:
         return JSONResponse({'error': error}, status_code=400)
     return JSONResponse({'agent': agent}, status_code=201)

@@ -4,7 +4,9 @@
 # These are the ACTUAL dependencies used by the code.
 # fastembed replaces sentence-transformers (15x lighter on ARM - no PyTorch needed)
 
-mcp>=1.0.0
+# Keep mcp on 1.x: version 2 renamed FastMCP and changed other parts server.py uses, so SOLUM
+# stops at startup with "No module named 'mcp.server.fastmcp'" (found 12/30/2026).
+mcp>=1.26.0,<2
 fastembed>=0.2.0
 numpy>=1.24.0
 uvicorn>=0.30.0

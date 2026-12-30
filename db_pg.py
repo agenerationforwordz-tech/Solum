@@ -22,6 +22,7 @@ import os
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 
+import numpy as np
 import psycopg2
 import psycopg2.extras
 import psycopg2.pool
@@ -172,7 +173,7 @@ def init_db():
             print(f"[db] Database ready — {count} thoughts loaded")
 
 
-def log_history(thought_id, action, old_content=None, new_content=None, changed_fields=None, source="unknown"):
+def log_history(thought_id, action, old_content=None, new_content=None, changed_fields=None, source="unknown", cur=None):
     """Log a mutation to the thought_history audit trail.
 
     Every create, update, and delete gets recorded here so we have a complete
@@ -186,14 +187,22 @@ def log_history(thought_id, action, old_content=None, new_content=None, changed_
     if changed_fields is None:
         changed_fields = []
 
+    sql = """INSERT INTO thought_history (thought_id, action, old_content, new_content, changed_fields, source)
+             VALUES (%s, %s, %s, %s, %s, %s)"""
+    values = (thought_id, action, old_content, new_content,
+              psycopg2.extras.Json(changed_fields), source)
+
+    # cur given = write inside the CALLER's open transaction and do NOT commit
+    # here, so the history entry and the change it describes commit together
+    # or not at all. delete_thought() uses this.
+    # cur=None = original behavior: own connection, own commit.
+    if cur is not None:
+        cur.execute(sql, values)
+        return
+
     with _get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """INSERT INTO thought_history (thought_id, action, old_content, new_content, changed_fields, source)
-                   VALUES (%s, %s, %s, %s, %s, %s)""",
-                (thought_id, action, old_content, new_content,
-                 psycopg2.extras.Json(changed_fields), source)
-            )
+        with conn.cursor() as own_cur:
+            own_cur.execute(sql, values)
         conn.commit()
 
 
@@ -208,6 +217,65 @@ def _index_to_branch_label(n):
         if n < 0:
             break
     return label
+
+
+def _branch_label_to_index(label):
+    """Inverse of _index_to_branch_label: 'a'->0, 'z'->25, 'aa'->26 ...
+    Returns None for anything that isn't a plain lowercase letter label."""
+    if not label or not label.isascii() or not label.isalpha() or not label.islower():
+        return None
+    n = 0
+    for ch in label:
+        n = n * 26 + (ord(ch) - ord("a") + 1)
+    return n - 1
+
+
+def _row_first(row):
+    """First column of a row from either cursor type used in this file
+    (plain tuple cursor or RealDictCursor). None stays None."""
+    if row is None:
+        return None
+    if isinstance(row, dict):
+        return next(iter(row.values()))
+    return row[0]
+
+
+def _next_branch_label(cur, parent_id):
+    """Next letter under a parent = one past the HIGHEST letter already used there.
+    The old way counted children, which hands a letter out twice once a child moves
+    away (a, b, c; b moves out; count=2 -> a second 'c'). max+1 never reuses one, so
+    an old reference like #12.b can't quietly point at a different thought later."""
+    cur.execute(
+        "SELECT branch_label FROM thoughts WHERE parent_id = %s AND branch_label IS NOT NULL",
+        (parent_id,),
+    )
+    used = [_branch_label_to_index(_row_first(r)) for r in cur.fetchall()]
+    used = [i for i in used if i is not None]
+    return _index_to_branch_label(max(used) + 1 if used else 0)
+
+
+def _root_star_id(cur, thought_id):
+    """Climb parent links to the top-level star (the first ancestor with no parent).
+    The tree is ONE level by design: star + branches. Naming a branch as the parent
+    used to file a grandchild, shown as '<1,000,000+ number>.<letter>'. Stops on a loop or after 100 hops."""
+    seen = set()
+    current = thought_id
+    while current not in seen and len(seen) < 100:
+        seen.add(current)
+        cur.execute("SELECT parent_id FROM thoughts WHERE id = %s", (current,))
+        row = cur.fetchone()
+        parent = _row_first(row)
+        if row is None or parent is None:
+            return current
+        current = parent
+    return current
+
+
+def get_root_star(thought_id):
+    """The top-level star a thought lives under (the thought itself if it is a star)."""
+    with _get_conn() as conn:
+        with conn.cursor() as cur:
+            return _root_star_id(cur, thought_id)
 
 
 def get_display_id(thought_id):
@@ -270,8 +338,10 @@ def store_thought(
                 # at 1,000,000) instead of the main SERIAL — the human-facing numbering
                 # is left untouched. The branch is shown as "<parent>.<label>"
                 # (e.g. 1063.a); label = next free letter under this parent.
-                cur.execute("SELECT COUNT(*) FROM thoughts WHERE parent_id = %s", (parent_id,))
-                _branch_label = _index_to_branch_label(cur.fetchone()[0])
+                # ONE LEVEL ONLY: if the named parent is itself a branch, file under
+                # its top-level star instead (server.py says so in its reply).
+                parent_id = _root_star_id(cur, parent_id)
+                _branch_label = _next_branch_label(cur, parent_id)
                 cur.execute(
                     """INSERT INTO thoughts (id, content, type, tags, people, source, machine, trigger, status, priority, parent_id, branch_label)
                        VALUES (nextval('branch_id_seq'), %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
@@ -489,28 +559,57 @@ def set_parent(thought_id, parent_id):
 
     with _get_conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            cur.execute("SELECT id, parent_id FROM thoughts WHERE id = %s", (thought_id,))
+            cur.execute("SELECT id, parent_id, branch_label FROM thoughts WHERE id = %s", (thought_id,))
             child = cur.fetchone()
             if not child:
                 return False, f"Thought #{thought_id} not found."
 
+            requested = parent_id
+            note = ""
+            label = None
             if parent_id is not None:
                 cur.execute("SELECT id, parent_id FROM thoughts WHERE id = %s", (parent_id,))
                 parent = cur.fetchone()
                 if not parent:
                     return False, f"Parent #{parent_id} not found."
-                if parent["parent_id"] == thought_id:
-                    return False, f"Cycle blocked: #{parent_id} is already a child of #{thought_id}."
+                # ONE LEVEL ONLY: a branch can't be a parent. Climb to its star.
+                # (This also covers the old one-level cycle check: if the requested
+                # parent sits under this thought, the climb lands on this thought.)
+                parent_id = _root_star_id(cur, parent_id)
+                if parent_id == thought_id:
+                    return False, f"Cycle blocked: #{requested} sits under #{thought_id}, so #{thought_id} can't become its child."
+                if parent_id != requested:
+                    note = f" #{requested} is a branch, not a star, so it was filed under its star #{parent_id} instead."
 
-            cur.execute("UPDATE thoughts SET parent_id = %s WHERE id = %s", (parent_id, thought_id))
+            if parent_id is None:
+                # Unlink: same as before (the old letter is left in place; it only
+                # displays when a parent is set, and a relink assigns a new one).
+                cur.execute("UPDATE thoughts SET parent_id = NULL WHERE id = %s", (thought_id,))
+            elif child["parent_id"] == parent_id and child["branch_label"]:
+                # Already a lettered child of this star: keep its letter, change nothing.
+                label = child["branch_label"]
+            else:
+                # Fresh letter under the new parent. The old code kept the previous
+                # letter, so a moved ".a" could collide with the star's own ".a".
+                label = _next_branch_label(cur, parent_id)
+                cur.execute(
+                    "UPDATE thoughts SET parent_id = %s, branch_label = %s WHERE id = %s",
+                    (parent_id, label, thought_id),
+                )
+
+            if parent_id is not None:
+                cur.execute("SELECT COUNT(*) AS n FROM thoughts WHERE parent_id = %s", (thought_id,))
+                kids = cur.fetchone()["n"]
+                if kids:
+                    note += f" Heads up: #{thought_id} has {kids} branch(es) of its own; they are now two levels below the star."
 
         conn.commit()
 
-    log_history(thought_id, action="update", changed_fields=["parent_id"], source="set_parent")
+    log_history(thought_id, action="update", changed_fields=["parent_id", "branch_label"], source="set_parent")
 
     if parent_id is None:
         return True, f"Unlinked #{thought_id} — it is now a top-level star."
-    return True, f"Linked #{thought_id} as a child of #{parent_id}."
+    return True, f"Linked #{thought_id} as a child of #{parent_id} (shown as #{parent_id}.{label}).{note}"
 
 
 def get_children(parent_id):
@@ -1205,12 +1304,20 @@ def delete_thought(thought_id):
             old_content = existing["content"]
             old_source = existing["source"]
 
+            # Write the history entry FIRST, in this same transaction, THEN delete.
+            # WHY: this used to delete + commit, then log on a separate
+            # connection afterward. If that log write failed, the thought was gone
+            # with no record anywhere. Now both commit together or neither does:
+            # if the history insert fails, _get_conn() rolls back and the thought
+            # is never deleted. A failed delete can be retried; lost content can't.
+            log_history(thought_id, action="delete", old_content=old_content,
+                        source=old_source, cur=cur)
+
             # Single DELETE — CASCADE handles thought_embeddings and thought_files
             cur.execute("DELETE FROM thoughts WHERE id = %s", (thought_id,))
 
         conn.commit()
 
-    log_history(thought_id, action="delete", old_content=old_content, source=old_source)
     return True
 
 
@@ -1489,23 +1596,37 @@ def get_startup_bundle(
     }
 
 
-def get_thought_history(thought_id=None, limit=50):
-    """Get audit trail entries from the thought_history table."""
+def get_thought_history(thought_id=None, limit=50, action=None):
+    """Get audit trail entries from the thought_history table.
+
+    action: optional filter, 'create' / 'update' / 'delete'.
+    WHY: server.py's get_history tool has always passed action=,
+    but this function never accepted it, so every get_history call crashed
+    with "unexpected keyword argument 'action'" before any SQL ran. Added
+    last in the signature so any positional caller keeps working.
+    """
+    # Build WHERE from whichever filters were given: one query covers all four
+    # combos (none, thought only, action only, both). Only the fixed strings
+    # below go into the SQL text; every value is passed as a %s parameter.
+    conditions = []
+    params = []
+    if thought_id is not None:
+        conditions.append("thought_id = %s")
+        params.append(thought_id)
+    if action:
+        conditions.append("action = %s")
+        params.append(action)
+    where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+    params.append(limit)
+
     with _get_conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            if thought_id is not None:
-                cur.execute("""
-                    SELECT id, thought_id, action, old_content, new_content,
-                           changed_fields, source, timestamp
-                    FROM thought_history WHERE thought_id = %s
-                    ORDER BY timestamp DESC LIMIT %s
-                """, (thought_id, limit))
-            else:
-                cur.execute("""
-                    SELECT id, thought_id, action, old_content, new_content,
-                           changed_fields, source, timestamp
-                    FROM thought_history ORDER BY timestamp DESC LIMIT %s
-                """, (limit,))
+            cur.execute(f"""
+                SELECT id, thought_id, action, old_content, new_content,
+                       changed_fields, source, timestamp
+                FROM thought_history {where}
+                ORDER BY timestamp DESC LIMIT %s
+            """, params)
             rows = cur.fetchall()
 
     results = []
@@ -1615,6 +1736,28 @@ def get_system_config(key):
     if row is None:
         return None
     return row["value"] if isinstance(row, dict) else row[0]
+
+
+def get_latest_checkpoint(agent_tag):
+    """Newest thought tagged both 'checkpoint' and agent_tag ('agent:<name>'), as a dict, or None."""
+    with _get_conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT id, content, created_at FROM thoughts WHERE tags @> %s ORDER BY id DESC LIMIT 1",
+                (psycopg2.extras.Json(["checkpoint", agent_tag]),),
+            )
+            row = cur.fetchone()
+    return dict(row) if row else None
+
+
+def get_embedding(thought_id):
+    """A thought's stored vector as a numpy array, or None. Read as text so it works however
+    the connection is set up to return pgvector columns."""
+    with _get_conn() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute("SELECT embedding::text AS v FROM thought_embeddings WHERE thought_id = %s", (thought_id,))
+            row = cur.fetchone()
+    return np.array(json.loads(row["v"]), dtype=np.float32) if row else None
 
 
 def get_constellation_rows():
